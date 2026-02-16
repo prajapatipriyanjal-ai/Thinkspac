@@ -1,0 +1,289 @@
+"""
+THINKORA - Global Student Discussion Platform
+Main Flask Application
+"""
+
+from flask import Flask, render_template, request, redirect, url_for, flash, session
+from werkzeug.security import generate_password_hash, check_password_hash
+import sqlite3
+import os
+from datetime import datetime
+
+app = Flask(__name__)
+# Secret key for session security (keeps user logged in)
+app.secret_key = 'thinkora-dev-secret-key-change-in-production'
+
+# Database configuration
+DATABASE = os.path.join(app.instance_path, 'thinkora.db')
+
+# Ensure instance folder exists
+os.makedirs(app.instance_path, exist_ok=True)
+
+
+# ==================== DATABASE HELPERS ====================
+
+def get_db():
+    """Connect to SQLite database"""
+    conn = sqlite3.connect(DATABASE)
+    conn.row_factory = sqlite3.Row  # Makes data accessible like dictionaries
+    return conn
+
+
+def init_db():
+    """Create tables if they don't exist"""
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    # Users table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            full_name TEXT,
+            country TEXT,
+            subject TEXT,
+            bio TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    # Posts table
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users (id)
+        )
+    ''')
+    
+    # Reports table (for MVP, just stores them)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            reporter_id INTEGER NOT NULL,
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (post_id) REFERENCES posts (id),
+            FOREIGN KEY (reporter_id) REFERENCES users (id)
+        )
+    ''')
+    
+    conn.commit()
+    conn.close()
+
+
+# Initialize database on startup
+init_db()
+
+
+# ==================== ROUTES ====================
+
+@app.route('/')
+def index():
+    """Homepage - Vision and introduction"""
+    return render_template('index.html')
+
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    """User registration"""
+    if request.method == 'POST':
+        username = request.form['username']
+        email = request.form['email']
+        password = request.form['password']
+        
+        # Simple validation
+        if not username or not password:
+            flash('Username and password are required!', 'error')
+            return redirect(url_for('register'))
+        
+        # Hash password for security
+        password_hash = generate_password_hash(password)
+        
+        try:
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute(
+                'INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
+                (username, email, password_hash)
+            )
+            conn.commit()
+            conn.close()
+            
+            flash('Account created! Please log in.', 'success')
+            return redirect(url_for('login'))
+            
+        except sqlite3.IntegrityError:
+            flash('Username or email already exists.', 'error')
+            return redirect(url_for('register'))
+    
+    return render_template('login.html', mode='register')
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """User login"""
+    if request.method == 'POST':
+        username = request.form['username']
+        password = request.form['password']
+        
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
+        user = cursor.fetchone()
+        conn.close()
+        
+        if user and check_password_hash(user['password_hash'], password):
+            session['user_id'] = user['id']
+            session['username'] = user['username']
+            flash(f'Welcome back, {username}!', 'success')
+            return redirect(url_for('feed'))
+        else:
+            flash('Invalid username or password.', 'error')
+    
+    return render_template('login.html', mode='login')
+
+
+@app.route('/logout')
+def logout():
+    """Log out user"""
+    session.clear()
+    flash('You have been logged out.', 'info')
+    return redirect(url_for('index'))
+
+
+@app.route('/feed', methods=['GET', 'POST'])
+def feed():
+    """Public discussion feed"""
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    # Handle new post
+    if request.method == 'POST':
+        if 'user_id' not in session:
+            flash('Please log in to post.', 'error')
+            return redirect(url_for('login'))
+        
+        content = request.form['content']
+        if content.strip():
+            cursor.execute(
+                'INSERT INTO posts (user_id, content) VALUES (?, ?)',
+                (session['user_id'], content.strip())
+            )
+            conn.commit()
+            flash('Your thought has been shared!', 'success')
+        
+        return redirect(url_for('feed'))
+    
+    # Get all posts with user info (newest first)
+    cursor.execute('''
+        SELECT posts.*, users.username, users.full_name, users.country, users.subject
+        FROM posts 
+        JOIN users ON posts.user_id = users.id 
+        ORDER BY posts.created_at DESC
+    ''')
+    posts = cursor.fetchall()
+    conn.close()
+    
+    return render_template('feed.html', posts=posts)
+
+
+@app.route('/profile/<username>')
+def profile(username):
+    """View user profile"""
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    # Get user info
+    cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
+    user = cursor.fetchone()
+    
+    if not user:
+        flash('User not found.', 'error')
+        return redirect(url_for('feed'))
+    
+    # Get user's posts
+    cursor.execute('''
+        SELECT * FROM posts WHERE user_id = ? ORDER BY created_at DESC
+    ''', (user['id'],))
+    posts = cursor.fetchall()
+    
+    conn.close()
+    
+    return render_template('profile.html', user=user, posts=posts)
+
+
+@app.route('/profile/edit', methods=['GET', 'POST'])
+def edit_profile():
+    """Edit own profile"""
+    if 'user_id' not in session:
+        flash('Please log in first.', 'error')
+        return redirect(url_for('login'))
+    
+    conn = get_db()
+    cursor = conn.cursor()
+    
+    if request.method == 'POST':
+        full_name = request.form.get('full_name', '')
+        country = request.form.get('country', '')
+        subject = request.form.get('subject', '')
+        bio = request.form.get('bio', '')
+        
+        cursor.execute('''
+            UPDATE users 
+            SET full_name = ?, country = ?, subject = ?, bio = ?
+            WHERE id = ?
+        ''', (full_name, country, subject, bio, session['user_id']))
+        
+        conn.commit()
+        conn.close()
+        
+        flash('Profile updated successfully!', 'success')
+        return redirect(url_for('profile', username=session['username']))
+    
+    # Get current user data
+    cursor.execute('SELECT * FROM users WHERE id = ?', (session['user_id'],))
+    user = cursor.fetchone()
+    conn.close()
+    
+    return render_template('edit_profile.html', user=user)
+
+
+@app.route('/report/<int:post_id>', methods=['POST'])
+def report(post_id):
+    """Report a post (MVP: just stores it)"""
+    if 'user_id' not in session:
+        flash('Please log in to report.', 'error')
+        return redirect(url_for('login'))
+    
+    reason = request.form.get('reason', 'No reason provided')
+    
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute(
+        'INSERT INTO reports (post_id, reporter_id, reason) VALUES (?, ?, ?)',
+        (post_id, session['user_id'], reason)
+    )
+    conn.commit()
+    conn.close()
+    
+    flash('Thank you for reporting. We will review this content.', 'success')
+    return redirect(url_for('feed'))
+
+
+@app.route('/guidelines')
+def guidelines():
+    """Community guidelines page"""
+    return render_template('guidelines.html')
+
+
+# ==================== RUN ====================
+
+if __name__ == '__main__':
+    # debug=True helps during development (auto-reload, error pages)
+    app.run(debug=True, host='0.0.0.0', port=5000)
